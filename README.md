@@ -244,13 +244,11 @@ ROVER (Recognizer Output Voting Error Reduction) inspired:
 
 ## Sample Results
 
-| Image | Tesseract | EasyOCR | PaddleOCR | TrOCR | docTR | Fusion |
-|---|---|---|---|---|---|---|
-| Printed invoice | CER=0.04 | CER=0.07 | CER=0.03 | CER=0.12 | CER=0.02 | **CER=0.01** |
-| Handwritten note | CER=0.28 | CER=0.19 | CER=0.17 | CER=0.09 | CER=0.22 | **CER=0.08** |
-| Street sign | CER=0.31 | CER=0.06 | CER=0.08 | — | CER=0.14 | **CER=0.05** |
-
-*(Indicative numbers; actual results depend on image quality and content.)*
+> **No benchmark results are included in this repository.**
+> The numbers that appeared here previously were illustrative only and were not
+> obtained by actually running any benchmark.  Run the benchmark script yourself
+> (see [Running the Benchmark](#running-the-benchmark)) against one of the
+> [recommended datasets](#benchmarking-datasets) to obtain real figures.
 
 ---
 
@@ -266,17 +264,50 @@ minimal environment.
 
 ---
 
-## Known Limitations & Future Work
+## Known Limitations & Current Behavior
 
+### PDF Support
+- **Only the first page of a PDF is processed.**  Multi-page PDF support is
+  not yet implemented.  When a multi-page PDF is uploaded, the system logs a
+  warning and processes page 1 only.  Pages 2+ are silently skipped.
+- **System dependency required**: PDF processing requires
+  [poppler](https://poppler.freedesktop.org/) to be installed (`poppler-utils`
+  on Debian/Ubuntu, available in the Docker image).
+
+### Engine Languages
+- Supported Tesseract-style language codes: `eng`, `fra`, `deu`, `spa`,
+  `chi_sim`, `ara`.  Passing an unsupported code returns an error result for
+  that engine and continues with the remaining engines.  It does **not** crash
+  the application.
+
+### Confidence Values
+- Confidence scores are **not cross-engine calibrated**.  A 0.9 from Tesseract
+  does not mean the same thing as a 0.9 from EasyOCR.  `word_level_vote` uses
+  them as relative weights within a single run; `confidence_select` picks the
+  engine reporting the highest value and may not pick the most accurate engine.
+
+### Model Downloads
+- TrOCR, EasyOCR, PaddleOCR, and docTR download model weights on first use
+  (~200 MB – 2 GB each).  The first request may take several minutes.
+- `/health` reports which engine packages are importable but cannot guarantee
+  model weights are cached locally.
+
+### Docker / Installation
+- The Docker image has not been built or tested in CI.  It is provided as a
+  starting point.  Verify by running `docker build -t smart-ocr .` in your own
+  environment.
+- PaddlePaddle and PyTorch may conflict if installed in the same virtual
+  environment.  Use Docker or separate virtual environments if you encounter
+  dependency errors.
+
+### Future Work
 - **LLM post-correction**: Pass the fused text through a small language model
-  (e.g. `gpt-4o-mini`) for grammar-aware error correction.
-- **Multilingual support**: Extend TrOCR with multilingual checkpoints;
-  add language auto-detection.
-- **Trained CNN classifier**: Replace the rule-based classifier with a
-  fine-tuned MobileNetV2 trained on IAM + SROIE + ICDAR data.
-- **Mobile app**: Wrap the FastAPI backend with a React Native frontend.
-- **Streaming inference**: Stream token-by-token output from TrOCR for large
-  documents to reduce perceived latency.
+  for grammar-aware error correction.
+- **Multi-page PDF**: Process each page independently and return per-page results.
+- **Multilingual TrOCR**: Use multilingual checkpoints and add language
+  auto-detection.
+- **Trained CNN classifier**: Replace the rule-based image classifier with a
+  fine-tuned MobileNetV2.
 
 ---
 

@@ -59,13 +59,16 @@ def _minimal_png() -> bytes:
 # ---------------------------------------------------------------------------
 
 def test_health_endpoint() -> None:
-    """GET /health must return status 'ok'."""
+    """GET /health must return status 'ok' and the expected schema."""
     client = _get_client()
     resp = client.get("/health")
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert "engines_available" in body
+    # Renamed from engines_available to engines_configured in audit round
+    assert "engines_configured" in body
+    assert "engines_importable" in body
+    assert "engines_not_importable" in body
     assert "fusion_methods" in body
 
 
@@ -211,3 +214,120 @@ def test_ocr_endpoint_success_mocked() -> None:
     assert body["final_text"] == "Hello World"
     assert "engine_results" in body
     assert "scores" in body
+
+
+# ---------------------------------------------------------------------------
+# Audit-round: corrupt file, /health, temp dir cleanup, concurrency
+# ---------------------------------------------------------------------------
+
+def test_corrupt_image_returns_422() -> None:
+    """Uploading a .png file containing random non-image bytes must return 422."""
+    client = _get_client()
+    garbage = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d"
+    resp = client.post(
+        "/ocr",
+        files={"file": ("corrupt.png", garbage, "image/png")},
+        data={"mode": "auto"},
+    )
+    assert resp.status_code == 422, (
+        f"Expected 422 for corrupt file, got {resp.status_code}"
+    )
+    body = resp.json()
+    assert "corrupt" in str(body.get("detail", "")).lower() or \
+           "valid" in str(body.get("detail", "")).lower()
+
+
+def test_health_distinguishes_importable_engines() -> None:
+    """/health must report engines_importable and engines_not_importable separately.
+
+    The response must NOT simply return a static list claiming all engines work.
+    """
+    client = _get_client()
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "engines_importable" in body, "Missing engines_importable key"
+    assert "engines_not_importable" in body, "Missing engines_not_importable key"
+    assert "engines_configured" in body, "Missing engines_configured key"
+    # Every engine must be in one of the two lists
+    all_reported = set(body["engines_importable"]) | set(body["engines_not_importable"])
+    for engine in body["engines_configured"]:
+        assert engine in all_reported, f"Engine '{engine}' missing from health report"
+
+
+def test_all_engines_failed_in_response() -> None:
+    """When the pipeline reports all_engines_failed=True, the response must include it."""
+    client = _get_client()
+    mock_payload = {
+        "image_type": "printed",
+        "classifier": {"type": "printed", "confidence": 0.5, "method": "rule_based"},
+        "engines_used": ["tesseract"],
+        "fusion_method": "word_level_vote",
+        "final_text": "",
+        "all_engines_failed": True,
+        "fusion_detail": {"method": "word_level_vote"},
+        "engine_results": [
+            {"engine": "tesseract", "text": "",
+             "confidence": 0.0, "time": 0.1, "error": "binary not found"}
+        ],
+        "scores": {"tesseract": {"CER": None, "WER": None},
+                   "fusion": {"CER": None, "WER": None}},
+    }
+    with patch("smart_ocr.api._run_ocr_pipeline", return_value=mock_payload):
+        resp = client.post(
+            "/ocr",
+            files={"file": ("test.png", _minimal_png(), "image/png")},
+            data={"mode": "auto"},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body.get("all_engines_failed") is True
+
+
+def test_concurrent_requests_semaphore() -> None:
+    """Multiple concurrent requests must each complete without interfering with each other.
+
+    We mock the pipeline to verify the semaphore does not deadlock and that
+    each request receives its own result.
+    """
+    import threading
+    client = _get_client()
+
+    call_counter = {"n": 0}
+
+    def mock_pipeline(*args, **kwargs):
+        import time as _time
+        call_counter["n"] += 1
+        n = call_counter["n"]
+        _time.sleep(0.01)  # simulate brief work
+        return {
+            "image_type": "printed",
+            "classifier": {"type": "printed", "confidence": 0.9, "method": "rule_based"},
+            "engines_used": ["tesseract"],
+            "fusion_method": "word_level_vote",
+            "final_text": f"result_{n}",
+            "all_engines_failed": False,
+            "fusion_detail": {},
+            "engine_results": [],
+            "scores": {},
+        }
+
+    results = {}
+
+    def make_request(idx):
+        with patch("smart_ocr.api._run_ocr_pipeline", side_effect=mock_pipeline):
+            resp = client.post(
+                "/ocr",
+                files={"file": (f"test_{idx}.png", _minimal_png(), "image/png")},
+                data={"mode": "auto"},
+            )
+        results[idx] = resp.status_code
+
+    threads = [threading.Thread(target=make_request, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    for idx, status in results.items():
+        assert status == 200, f"Request {idx} returned {status}"

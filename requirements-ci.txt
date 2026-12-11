@@ -11,7 +11,7 @@
 # run in CI unless the INTEGRATION_TESTS=1 env var is set.
 
 # Core image processing
-opencv-python-headless>=4.8,<5
+opencv-python-headless>=4.8
 Pillow>=10.0,<13
 numpy>=1.24
 

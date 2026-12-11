@@ -182,11 +182,39 @@ def run_tesseract(image_path: str, language: str = "eng") -> EngineResult:
 # Module 4b: EasyOCR
 # ---------------------------------------------------------------------------
 
+# Explicit mapping of supported Tesseract→EasyOCR language codes.
+# Unknown codes are NOT silently truncated; they raise ValueError instead.
+_EASYOCR_LANG_MAP: Dict[str, str] = {
+    "eng": "en",
+    "fra": "fr",
+    "deu": "de",
+    "spa": "es",
+    "chi_sim": "ch_sim",
+    "zh": "ch_sim",
+    "ara": "ar",
+    # Add more mappings here as needed
+}
+
+
 def _normalise_easyocr_lang(language: str) -> str:
-    """Map a Tesseract-style language code to an EasyOCR language code."""
-    if language in ("chi_sim", "zh"):
-        return "ch_sim"
-    return language[:2]
+    """Map a Tesseract-style language code to an EasyOCR language code.
+
+    Args:
+        language: Tesseract-style code (e.g. "eng", "fra", "chi_sim").
+
+    Returns:
+        EasyOCR language code string.
+
+    Raises:
+        ValueError: If the language is not in the known mapping.
+                    Callers can catch this and return an error EngineResult.
+    """
+    if language in _EASYOCR_LANG_MAP:
+        return _EASYOCR_LANG_MAP[language]
+    raise ValueError(
+        f"EasyOCR: unsupported language '{language}'. "
+        f"Supported: {sorted(_EASYOCR_LANG_MAP)}"
+    )
 
 
 def _get_easyocr(language: str = "en") -> Any:
@@ -216,11 +244,16 @@ def run_easyocr(image_path: str, language: str = "eng") -> EngineResult:
         language:   Language code (Tesseract-style; mapped internally).
 
     Returns:
-        Standard EngineResult dict.
+        Standard EngineResult dict.  Returns error result for unsupported
+        language codes rather than silently using the wrong model.
     """
     t0 = time.perf_counter()
     try:
-        reader = _get_easyocr(language)
+        try:
+            reader = _get_easyocr(language)
+        except ValueError as lang_exc:
+            logger.warning("EasyOCR language error: %s", lang_exc)
+            return _error_result("easyocr", lang_exc, time.perf_counter() - t0)
         results = reader.readtext(image_path, detail=1)
 
         words, confs, boxes = [], [], []
@@ -248,16 +281,37 @@ def run_easyocr(image_path: str, language: str = "eng") -> EngineResult:
 # Module 4c: PaddleOCR
 # ---------------------------------------------------------------------------
 
-_PADDLE_LANG_MAP = {
-    "chi_sim": "ch", "zh": "ch",
-    "fra": "fr", "deu": "de", "spa": "es", "ara": "ar",
+# Explicit supported PaddleOCR language mapping.
+_PADDLE_LANG_MAP: Dict[str, str] = {
     "eng": "en",
+    "chi_sim": "ch",
+    "zh": "ch",
+    "fra": "fr",
+    "deu": "de",
+    "spa": "es",
+    "ara": "ar",
+    # Add more mappings here as needed
 }
 
 
 def _normalise_paddle_lang(language: str) -> str:
-    """Map a Tesseract-style language code to a PaddleOCR language code."""
-    return _PADDLE_LANG_MAP.get(language, language[:2])
+    """Map a Tesseract-style language code to a PaddleOCR language code.
+
+    Args:
+        language: Tesseract-style code.
+
+    Returns:
+        PaddleOCR language code string.
+
+    Raises:
+        ValueError: If the language is not in the known mapping.
+    """
+    if language in _PADDLE_LANG_MAP:
+        return _PADDLE_LANG_MAP[language]
+    raise ValueError(
+        f"PaddleOCR: unsupported language '{language}'. "
+        f"Supported: {sorted(_PADDLE_LANG_MAP)}"
+    )
 
 
 def _get_paddleocr(language: str = "en", det_only: bool = False) -> Any:
@@ -303,11 +357,16 @@ def run_paddleocr(image_path: str, language: str = "eng") -> EngineResult:
         language:   Language code.
 
     Returns:
-        Standard EngineResult dict.
+        Standard EngineResult dict.  Returns error result for unsupported
+        language codes rather than silently using the wrong model.
     """
     t0 = time.perf_counter()
     try:
-        ocr = _get_paddleocr(language)
+        try:
+            ocr = _get_paddleocr(language)
+        except ValueError as lang_exc:
+            logger.warning("PaddleOCR language error: %s", lang_exc)
+            return _error_result("paddleocr", lang_exc, time.perf_counter() - t0)
         raw = ocr.ocr(image_path, cls=True)
 
         words, confs, boxes = [], [], []
@@ -612,6 +671,11 @@ def run_engine(
     return runner(image_path, language=language)
 
 
+def all_engines_failed(results: List[EngineResult]) -> bool:
+    """Return True if every result in *results* has an error or empty text."""
+    return all(bool(r.get("error")) or not r.get("text", "").strip() for r in results)
+
+
 def run_all(
     engines: List[str],
     original_path: str,
@@ -622,6 +686,7 @@ def run_all(
     """Run multiple engines in parallel using ThreadPoolExecutor.
 
     Tesseract receives the CLEAN image; all other engines receive the ORIGINAL.
+    One engine failing never prevents other engines from running.
 
     Args:
         engines:       List of engine names to run.
@@ -632,7 +697,13 @@ def run_all(
 
     Returns:
         List of EngineResult dicts, in the order engines were submitted.
+        Always returns one entry per engine; failed engines carry ``error`` != None.
+        Call ``all_engines_failed(results)`` to detect total failure.
     """
+    if not engines:
+        logger.warning("run_all called with empty engine list.")
+        return []
+
     logger.info("Running engines in parallel: %s", engines)
     futures_map = {}
 
@@ -653,4 +724,9 @@ def run_all(
         except Exception as exc:
             results_by_name[name] = _error_result(name, exc)
 
-    return [results_by_name[n] for n in engines if n in results_by_name]
+    ordered = [results_by_name[n] for n in engines if n in results_by_name]
+
+    if all_engines_failed(ordered):
+        logger.warning("All engines failed for this request: %s", engines)
+
+    return ordered

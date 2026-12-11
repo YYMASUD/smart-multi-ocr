@@ -199,14 +199,22 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
     Algorithm
     ---------
     1. Filter out failed / empty results.
-    2. Choose the anchor = the highest-confidence result.
+    2. Choose the anchor = the highest-confidence result.  On a tie the
+       engine that appears earliest in *results* wins (deterministic).
     3. Align each other result to the anchor word-by-word.
-    4. For each anchor position, accumulate votes weighted by engine confidence.
-    5. At each position, select the word with the highest total weight.
+    4. For each anchor position, accumulate votes.  When all engines report
+       zero confidence, votes are unweighted (each engine counts equally).
+    5. At each position, select the winning word.  Ties are broken
+       alphabetically by normalised word so the output is fully deterministic.
     6. Return the final text plus per-word agreement scores.
 
-    Low-agreement words (agreement < FUSION_LOW_AGREEMENT_THRESHOLD) are flagged
-    so the UI can highlight them.
+    **Important**: confidence values reported by different engines are
+    *not* cross-engine calibrated.  Within a single run they are used
+    as relative weights, but should not be compared between engines or
+    interpreted as absolute accuracy estimates.
+
+    Low-agreement words (agreement < FUSION_LOW_AGREEMENT_THRESHOLD) are
+    flagged so the UI can highlight them.
 
     Args:
         results: List of EngineResult dicts.
@@ -216,7 +224,8 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
             ``"text"``             – final fused text string,
             ``"method"``           – "word_level_vote",
             ``"word_scores"``      – list of {"word": str, "agreement": float},
-            ``"low_agreement_words"`` – list of word strings below threshold.
+            ``"low_agreement_words"`` – list of word strings below threshold,
+            ``"all_engines_failed"`` – True when every input had an error/was empty.
     """
     valid = _valid_results(results)
     if not valid:
@@ -225,6 +234,7 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
             "method": "word_level_vote",
             "word_scores": [],
             "low_agreement_words": [],
+            "all_engines_failed": True,
         }
 
     # Single result shortcut
@@ -236,25 +246,49 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
             "method": "word_level_vote",
             "word_scores": word_scores,
             "low_agreement_words": [],
+            "all_engines_failed": False,
         }
 
-    # Step 2: anchor = highest confidence
-    anchor = max(valid, key=lambda r: float(r.get("confidence", 0.0)))
+    # Step 2: anchor = highest confidence (stable: earliest in list on tie)
+    anchor = max(
+        enumerate(valid),
+        key=lambda iv: (float(iv[1].get("confidence", 0.0)), -iv[0]),
+    )[1]
     anchor_words = _tokenise(anchor["text"])
-    anchor_conf = float(anchor.get("confidence", 1.0))
+
+    # When all engines report zero confidence use equal weighting (1.0 each).
+    raw_confs = [float(r.get("confidence", 0.0)) for r in valid]
+    total_raw = sum(raw_confs)
+    if total_raw == 0.0:
+        confs = [1.0] * len(valid)
+        total_weight = float(len(valid))
+    else:
+        confs = raw_confs
+        total_weight = total_raw
+    anchor_conf = confs[valid.index(anchor)]
 
     logger.debug(
         "word_level_vote: anchor engine=%s (%d words)", anchor["engine"], len(anchor_words)
     )
 
     if not anchor_words:
-        # Anchor is empty; just join all texts
-        all_text = " ".join(r["text"] for r in valid)
+        # Anchor is empty; try other engines in confidence order
+        for r in sorted(valid, key=lambda x: float(x.get("confidence", 0.0)), reverse=True):
+            if _tokenise(r["text"]):
+                return {
+                    "text": r["text"],
+                    "method": "word_level_vote",
+                    "word_scores": [{"word": w, "agreement": 0.5}
+                                    for w in _tokenise(r["text"])],
+                    "low_agreement_words": _tokenise(r["text"]),
+                    "all_engines_failed": False,
+                }
         return {
-            "text": all_text,
+            "text": "",
             "method": "word_level_vote",
             "word_scores": [],
             "low_agreement_words": [],
+            "all_engines_failed": True,
         }
 
     # Step 3–4: accumulate per-position votes
@@ -266,14 +300,13 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
         key = aw.lower()
         votes[i][key] = votes[i].get(key, 0.0) + anchor_conf
 
-    # Store original-case mapping for each normalised word
+    # Store original-case mapping (first-seen wins; anchor words seeded first)
     original_case: Dict[str, str] = {aw.lower(): aw for aw in anchor_words}
 
-    for r in valid:
+    for r, r_conf in zip(valid, confs):
         if r is anchor:
             continue
         hyp_words = _tokenise(r["text"])
-        engine_conf = float(r.get("confidence", 0.5))
         aligned = _align_words(anchor_words, hyp_words)
 
         for pos, (aw, hw) in enumerate(aligned):
@@ -281,28 +314,29 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
                 break
             if hw is not None:
                 key = hw.lower()
-                votes[pos][key] = votes[pos].get(key, 0.0) + engine_conf
-                # Prefer original case of the first occurrence
+                votes[pos][key] = votes[pos].get(key, 0.0) + r_conf
                 if key not in original_case:
                     original_case[key] = hw
 
-    # Step 5: pick the highest-weight word at each position
+    # Step 5: pick the winning word at each position.
+    # Tie-break: alphabetical order of the normalised key → fully deterministic.
     final_words: List[str] = []
     word_scores: List[Dict] = []
     low_agreement_words: List[str] = []
 
-    total_weight = sum(float(r.get("confidence", 0.5)) for r in valid)
-
     for i, vote_dict in enumerate(votes):
         if not vote_dict:
-            # Keep anchor word unchanged
             word = anchor_words[i]
-            agreement = anchor_conf / total_weight if total_weight else 0.0
+            best_weight = anchor_conf
         else:
-            best_key = max(vote_dict, key=vote_dict.__getitem__)
+            max_weight = max(vote_dict.values())
+            # Collect all keys at max weight, sort for determinism
+            best_keys = sorted(k for k, v in vote_dict.items() if v == max_weight)
+            best_key = best_keys[0]
             best_weight = vote_dict[best_key]
             word = original_case.get(best_key, best_key)
-            agreement = best_weight / total_weight if total_weight else 0.0
+
+        agreement = best_weight / total_weight if total_weight else 0.0
 
         final_words.append(word)
         word_scores.append({"word": word, "agreement": round(min(1.0, agreement), 4)})
@@ -318,6 +352,7 @@ def word_level_vote(results: List[Dict]) -> FusionResult:
         "method": "word_level_vote",
         "word_scores": word_scores,
         "low_agreement_words": low_agreement_words,
+        "all_engines_failed": False,
     }
 
 

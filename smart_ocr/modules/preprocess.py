@@ -44,6 +44,24 @@ def _load_image(image_path: str) -> np.ndarray:
     if suffix == ".pdf":
         try:
             from pdf2image import convert_from_path  # optional dependency
+            from pdf2image.exceptions import PDFInfoNotInstalledError
+
+            # Count pages first so we can warn about multi-page PDFs.
+            # We always process ONLY the first page.
+            try:
+                from pdf2image import pdfinfo_from_path
+                info = pdfinfo_from_path(str(path))
+                total_pages = info.get("Pages", 1)
+            except Exception:
+                total_pages = None  # pdfinfo not available; skip page check
+
+            if total_pages is not None and total_pages > 1:
+                logger.warning(
+                    "PDF '%s' has %d pages. Only the first page will be processed. "
+                    "Multi-page PDF support is not yet implemented.",
+                    image_path,
+                    total_pages,
+                )
 
             pages = convert_from_path(str(path), first_page=1, last_page=1, dpi=300)
             if not pages:
@@ -53,7 +71,8 @@ def _load_image(image_path: str) -> np.ndarray:
         except ImportError as exc:
             raise ImportError(
                 "pdf2image is required to process PDF files. "
-                "Install it with: pip install pdf2image"
+                "Install it with: pip install pdf2image\n"
+                "Also requires the 'poppler' system binary (see README)."
             ) from exc
 
     supported = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}

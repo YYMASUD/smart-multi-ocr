@@ -9,9 +9,8 @@
 # ============================================================
 
 # --- Core image processing ------------------------------------------
-# numpy<2 restriction was overly conservative; 2.x is compatible with
-# all pinned packages below on Python 3.10+.
-opencv-python-headless>=4.8,<5
+# opencv 4.x and 5.x both work; 5.x is the current release on Python 3.12+.
+opencv-python-headless>=4.8
 Pillow>=10.0,<13
 numpy>=1.24
 

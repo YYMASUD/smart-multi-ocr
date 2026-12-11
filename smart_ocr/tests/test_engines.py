@@ -296,3 +296,61 @@ def test_paddleocr_cache_keyed_by_language() -> None:
     assert _normalise_paddle_lang("ara") == "ar"
     # eng and fra must be distinct keys
     assert _normalise_paddle_lang("eng") != _normalise_paddle_lang("fra")
+
+
+# ---------------------------------------------------------------------------
+# Audit-round: language validation and all-engines-failed
+# ---------------------------------------------------------------------------
+
+def test_easyocr_unsupported_language_returns_error() -> None:
+    """run_easyocr must return an error result for an unsupported language,
+    not silently truncate it and use the wrong model.
+    """
+    from smart_ocr.modules.engines import run_easyocr
+    result = run_easyocr("/nonexistent.png", language="xyz_unknown")
+    assert result["engine"] == "easyocr"
+    assert result["error"] is not None, (
+        "Expected error result for unsupported language, got None"
+    )
+    assert "unsupported" in result["error"].lower() or "language" in result["error"].lower()
+
+
+def test_paddleocr_unsupported_language_returns_error() -> None:
+    """run_paddleocr must return an error result for an unsupported language."""
+    from smart_ocr.modules.engines import run_paddleocr
+    result = run_paddleocr("/nonexistent.png", language="xyz_unknown")
+    assert result["engine"] == "paddleocr"
+    assert result["error"] is not None
+    assert "unsupported" in result["error"].lower() or "language" in result["error"].lower()
+
+
+def test_easyocr_known_languages_map_correctly() -> None:
+    """Known language codes must map to their expected EasyOCR codes without error."""
+    from smart_ocr.modules.engines import _normalise_easyocr_lang
+    assert _normalise_easyocr_lang("eng") == "en"
+    assert _normalise_easyocr_lang("fra") == "fr"
+    assert _normalise_easyocr_lang("chi_sim") == "ch_sim"
+    assert _normalise_easyocr_lang("zh") == "ch_sim"
+
+
+def test_all_engines_failed_helper() -> None:
+    """all_engines_failed() must correctly detect total failure."""
+    from smart_ocr.modules.engines import all_engines_failed
+    all_failed = [
+        {"engine": "a", "text": "",      "error": "crash", "confidence": 0, "time": 0, "boxes": []},
+        {"engine": "b", "text": "   ",   "error": None,    "confidence": 0, "time": 0, "boxes": []},
+    ]
+    assert all_engines_failed(all_failed) is True
+
+    partial_fail = [
+        {"engine": "a", "text": "hello", "error": None,    "confidence": 0.9, "time": 0, "boxes": []},
+        {"engine": "b", "text": "",      "error": "crash", "confidence": 0,   "time": 0, "boxes": []},
+    ]
+    assert all_engines_failed(partial_fail) is False
+
+
+def test_run_all_empty_engines_list() -> None:
+    """run_all with an empty engine list must return an empty list, not crash."""
+    from smart_ocr.modules.engines import run_all
+    results = run_all([], "/any/path.png", "/any/clean.png")
+    assert results == []

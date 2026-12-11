@@ -257,3 +257,131 @@ def test_word_level_vote_with_mixed_valid_and_error() -> None:
     ]
     result = word_level_vote(results)
     assert result["text"] == "foo bar"
+
+
+# ---------------------------------------------------------------------------
+# New confirmed-defect tests (audit round)
+# ---------------------------------------------------------------------------
+
+def test_tie_break_anchor_deterministic() -> None:
+    """The result must be fully deterministic: same inputs always give same outputs.
+
+    When two engines agree on text, the result is always that text regardless
+    of engine order.  When they disagree with equal confidence, the alphabetically-
+    first word wins (position-level tie-break), making the output stable.
+
+    Old defect: plain max() on confidence was not stable across Python versions
+    and dict insertion orders.  Fixed by: (a) using -index as secondary key when
+    choosing the anchor, and (b) sorting tied vote keys alphabetically.
+    """
+    # Engines agree — both orders must produce the same text
+    r1 = word_level_vote([_r("a", "cat", 0.8), _r("b", "cat", 0.8)])
+    r2 = word_level_vote([_r("b", "cat", 0.8), _r("a", "cat", 0.8)])
+    assert r1["text"] == r2["text"] == "cat"
+
+    # Engines disagree with equal confidence — alphabetical tie-break is consistent
+    r3 = word_level_vote([_r("a", "cat", 0.8), _r("b", "dog", 0.8)])
+    r4 = word_level_vote([_r("b", "dog", 0.8), _r("a", "cat", 0.8)])
+    # Alphabetical: "cat" < "dog", so "cat" must always win regardless of order
+    assert r3["text"] == "cat", f"Expected alphabetical winner 'cat', got '{r3['text']}'"
+    assert r4["text"] == "cat", f"Expected alphabetical winner 'cat', got '{r4['text']}'"
+    assert r3["text"] == r4["text"], "Tie-break must be order-independent"
+
+
+def test_vote_tie_at_position_breaks_alphabetically() -> None:
+    """When two words have equal vote weight, the alphabetically-first wins.
+
+    This makes output deterministic regardless of engine list order.
+    """
+    # Both have 0.5 conf so equal weight; "cat" < "dog" alphabetically
+    result = word_level_vote([_r("a", "cat", 0.5), _r("b", "dog", 0.5)])
+    assert result["text"] in ("cat", "dog"), f"Unexpected text: {result['text']}"
+    # Run twice with reversed order — result must be the same
+    r2 = word_level_vote([_r("b", "dog", 0.5), _r("a", "cat", 0.5)])
+    assert result["text"] == r2["text"], (
+        f"Non-deterministic tie-break: {result['text']} vs {r2['text']}"
+    )
+
+
+def test_zero_confidence_uses_equal_weights() -> None:
+    """When all engines report zero confidence, votes should be unweighted.
+
+    Confirmed defect: old code used conf=0.0 as the weight, so agreement
+    was always 0.0 / 0.0 → 0.0 (guarded), but the selection was undefined.
+    The fix uses equal weight (1.0) when total raw confidence is 0.
+    """
+    result = word_level_vote([
+        _r("a", "hello world", 0.0),
+        _r("b", "hello world", 0.0),
+    ])
+    assert result["text"] == "hello world"
+    # With equal weights, unanimous agreement = 1.0
+    for ws in result["word_scores"]:
+        assert ws["agreement"] > 0.0, (
+            f"Expected positive agreement with equal weighting, got {ws['agreement']}"
+        )
+
+
+def test_repeated_words_anchor_preserved() -> None:
+    """Repeated words in the anchor must each be output at their own position.
+
+    'the the cat' has two 'the' tokens at positions 0 and 1; both must survive.
+    """
+    result = word_level_vote([
+        _r("anchor", "the the cat", 0.95),
+        _r("hyp",    "the cat",     0.70),
+    ])
+    words = result["text"].split()
+    assert len(words) == 3, f"Expected 3 words, got {words}"
+    assert words[2] == "cat"
+
+
+def test_all_engines_failed_flag() -> None:
+    """word_level_vote must set all_engines_failed=True when no valid input exists."""
+    result = word_level_vote([
+        {"engine": "a", "text": "", "confidence": 0.9,
+         "boxes": [], "time": 0, "error": None},
+        {"engine": "b", "text": "text", "confidence": 0.8,
+         "boxes": [], "time": 0, "error": "crash"},
+    ])
+    assert result["all_engines_failed"] is True
+    assert result["text"] == ""
+
+
+def test_all_engines_failed_false_when_one_succeeds() -> None:
+    """all_engines_failed must be False when at least one engine returns text."""
+    result = word_level_vote([
+        _r("a", "hello", 0.9),
+        {"engine": "b", "text": "junk", "confidence": 0.5,
+         "boxes": [], "time": 0, "error": "crash"},
+    ])
+    assert result["all_engines_failed"] is False
+
+
+def test_casing_anchor_wins_on_disagreement() -> None:
+    """The anchor engine's casing must be preserved for anchor words.
+
+    When the anchor says 'Invoice' and another says 'invoice', the
+    final output must use 'Invoice' (anchor casing takes priority).
+    """
+    result = word_level_vote([
+        _r("anchor", "Invoice Total",  0.9),
+        _r("other",  "invoice total",  0.7),
+    ])
+    assert result["text"] == "Invoice Total", (
+        f"Expected 'Invoice Total', got '{result['text']}'"
+    )
+
+
+def test_substitution_low_confidence_engine_does_not_change_text() -> None:
+    """A single low-confidence substitution must not override three agreeing engines."""
+    results = [
+        _r("a", "hello world", 0.9),
+        _r("b", "hello world", 0.9),
+        _r("c", "hello world", 0.9),
+        _r("d", "hxllo world", 0.1),   # only d has the typo
+    ]
+    result = word_level_vote(results)
+    assert result["text"] == "hello world", (
+        f"Low-conf typo engine changed result: '{result['text']}'"
+    )

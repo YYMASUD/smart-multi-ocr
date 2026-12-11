@@ -35,6 +35,8 @@ from typing import Optional
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
+import shutil
+
 from smart_ocr.config import (
     ALL_ENGINES,
     API_ALLOWED_EXTENSIONS,
@@ -45,7 +47,7 @@ from smart_ocr.config import (
     SUPPORTED_LANGUAGES,
 )
 from smart_ocr.modules.classifier import classify_image
-from smart_ocr.modules.engines import run_all
+from smart_ocr.modules.engines import all_engines_failed, run_all
 from smart_ocr.modules.evaluate import evaluate_all
 from smart_ocr.modules.fusion import _FUSION_METHODS, fuse
 from smart_ocr.modules.preprocess import preprocess
@@ -95,6 +97,30 @@ _semaphore: asyncio.Semaphore = asyncio.Semaphore(API_MAX_CONCURRENT_REQUESTS)
 
 
 # ---------------------------------------------------------------------------
+# Engine availability check (no model download — import-only)
+# ---------------------------------------------------------------------------
+
+def _check_engine_available(engine_name: str) -> bool:
+    """Return True if the engine's Python package can be imported.
+
+    Does NOT download or load any model weights.
+    """
+    import importlib.util
+
+    _engine_packages = {
+        "tesseract": "pytesseract",
+        "easyocr":   "easyocr",
+        "paddleocr": "paddleocr",
+        "trocr":     "transformers",
+        "doctr":     "doctr",
+    }
+    pkg = _engine_packages.get(engine_name)
+    if pkg is None:
+        return False
+    return importlib.util.find_spec(pkg) is not None
+
+
+# ---------------------------------------------------------------------------
 # Input validation helpers
 # ---------------------------------------------------------------------------
 
@@ -109,6 +135,28 @@ def _validate_extension(filename: str) -> None:
                 f"Allowed: {sorted(API_ALLOWED_EXTENSIONS)}"
             ),
         )
+
+
+def _validate_file_content(file_path: str, suffix: str) -> None:
+    """Attempt to open the file with PIL to verify it is a valid image.
+
+    Raises HTTPException 422 for corrupt or unreadable image files.
+    PDFs are not validated here (pdf2image handles them later).
+    """
+    if suffix == ".pdf":
+        return  # validated downstream by pdf2image
+
+    try:
+        from PIL import Image as PILImage
+
+        with PILImage.open(file_path) as img:
+            img.verify()  # checks for corruption without loading pixel data
+    except Exception as exc:
+        logger.warning("File content validation failed for '%s': %s", file_path, exc)
+        raise HTTPException(
+            status_code=422,
+            detail="Uploaded file is corrupt or not a valid image.",
+        ) from exc
 
 
 def _validate_image_dimensions(image_path: str) -> None:
@@ -138,6 +186,7 @@ def _validate_image_dimensions(image_path: str) -> None:
 
 def _run_ocr_pipeline(
     tmp_path: str,
+    request_dir: str,
     mode: str,
     manual_engines_str: Optional[str],
     fusion: str,
@@ -149,12 +198,20 @@ def _run_ocr_pipeline(
     This function is intentionally synchronous; it is called via
     ``run_in_executor`` so it never blocks the event loop.
 
+    Args:
+        tmp_path:    Path to the saved upload inside *request_dir*.
+        request_dir: Per-request temporary directory.  The pipeline writes
+                     all intermediate files here and the caller is responsible
+                     for cleaning it up.
+        …
+
     Raises:
         ValueError: On invalid parameters (fusion method, engine mode, etc.).
         RuntimeError: On unrecoverable preprocessing errors.
     """
-    # Preprocess
-    prep = preprocess(tmp_path)
+    # Preprocess — write intermediate files into the per-request dir so
+    # concurrent uploads with the same filename cannot collide.
+    prep = preprocess(tmp_path, output_dir=request_dir)
     original_path = prep["original"]
     clean_path = prep["clean"]
 
@@ -201,6 +258,7 @@ def _run_ocr_pipeline(
         "engines_used": engines_to_run,
         "fusion_method": fusion,
         "final_text": fusion_result["text"],
+        "all_engines_failed": all_engines_failed(engine_results),
         "fusion_detail": {
             k: v for k, v in fusion_result.items() if k != "word_scores"
         },
@@ -217,10 +275,20 @@ def _run_ocr_pipeline(
 
 @app.get("/health", summary="Health check")
 async def health() -> dict:
-    """Return service status."""
+    """Return service status.
+
+    Reports which engines are *importable* (package installed) without
+    downloading or loading model weights.  An engine listed under
+    ``engines_importable`` may still fail at inference time if its model
+    weights are not cached locally.
+    """
+    importable = [e for e in ALL_ENGINES if _check_engine_available(e)]
+    not_importable = [e for e in ALL_ENGINES if e not in importable]
     return {
         "status": "ok",
-        "engines_available": ALL_ENGINES,
+        "engines_configured": ALL_ENGINES,
+        "engines_importable": importable,
+        "engines_not_importable": not_importable,
         "fusion_methods": list(_FUSION_METHODS.keys()),
     }
 
@@ -282,10 +350,16 @@ async def ocr_endpoint(
             ),
         )
 
+    # Create a per-request temp directory so concurrent uploads with the
+    # same filename cannot collide in the shared preprocessed-output dir.
     suffix = Path(filename).suffix.lower()
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
+    request_dir = tempfile.mkdtemp(prefix="smart_ocr_")
+    tmp_path = os.path.join(request_dir, f"upload{suffix}")
+    with open(tmp_path, "wb") as fh:
+        fh.write(content)
+
+    # Validate file content (magic bytes / PIL open) before heavy work
+    _validate_file_content(tmp_path, suffix)
 
     # --- Run OCR (non-blocking) ---------------------------------------------
     loop = asyncio.get_event_loop()
@@ -295,6 +369,7 @@ async def ocr_endpoint(
             pipeline = partial(
                 _run_ocr_pipeline,
                 tmp_path,
+                request_dir,
                 mode,
                 engines,
                 fusion,
@@ -315,9 +390,10 @@ async def ocr_endpoint(
             detail="OCR processing failed. See server logs for details.",
         ) from exc
     finally:
+        # Remove entire per-request directory (upload + preprocessed files)
         try:
-            os.unlink(tmp_path)
-        except OSError:
+            shutil.rmtree(request_dir, ignore_errors=True)
+        except Exception:  # noqa: BLE001
             pass
 
     return JSONResponse(content=payload)
