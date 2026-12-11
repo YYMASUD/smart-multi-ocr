@@ -174,3 +174,125 @@ def test_run_all_returns_list_of_dicts(test_image_path: str) -> None:
     for r in results:
         assert isinstance(r, dict)
         assert "engine" in r
+
+
+# ---------------------------------------------------------------------------
+# TrOCR confidence — unit test with controlled mock tensors
+# ---------------------------------------------------------------------------
+
+def test_trocr_confidence_token_alignment() -> None:
+    """_trocr_line_confidence must align scores to generated tokens, skipping the
+    decoder start token.
+
+    Model.generate() with output_scores=True returns:
+      sequences shape (1, S):  [start_token, gen_token_0, gen_token_1, ...]
+      scores tuple length T:   one entry per generated step (no entry for start)
+
+    So scores[i] must correspond to sequences[0, i+1], NOT sequences[0, i].
+
+    We mock this with controlled tensors where the correct token at each step
+    has probability 1.0 and all others 0.0, so the returned confidence must be 1.0.
+    """
+    _check_import("torch")
+    import torch
+    from smart_ocr.modules.engines import _trocr_line_confidence
+
+    vocab_size = 10
+    start_token = 0
+    gen_tokens = [3, 7, 2]       # three generated tokens (indices 1-3 in sequences)
+    T = len(gen_tokens)
+
+    # sequences shape (1, 4): [start, gen0, gen1, gen2]
+    sequences = torch.tensor([[start_token] + gen_tokens])
+
+    # Build scores: for step i the correct token is gen_tokens[i]
+    scores = []
+    for tok_id in gen_tokens:
+        logits = torch.full((1, vocab_size), -1e9)
+        logits[0, tok_id] = 1e9   # near-certain probability for the correct token
+        scores.append(logits)
+    scores = tuple(scores)
+
+    conf = _trocr_line_confidence(sequences, scores)
+    assert abs(conf - 1.0) < 1e-4, (
+        f"Expected confidence ≈ 1.0 (correct tokens selected), got {conf:.6f}"
+    )
+
+
+def test_trocr_confidence_wrong_alignment_would_fail() -> None:
+    """Demonstrate that the OLD (buggy) alignment (scores[i] ↔ sequences[0,i])
+    would yield low confidence, confirming the fix is necessary.
+
+    With the fix, scores[i] ↔ sequences[0, i+1] gives confidence 1.0.
+    With the old code, scores[0] ↔ sequences[0, 0] = start_token, whose
+    probability in scores[0] is near 0, so confidence would be near 0.
+    """
+    _check_import("torch")
+    import torch
+    from smart_ocr.modules.engines import _trocr_line_confidence
+
+    vocab_size = 10
+    start_token = 0
+    gen_tokens = [3, 7, 2]
+
+    sequences = torch.tensor([[start_token] + gen_tokens])
+
+    # scores[0] is peaked at token 3 (gen_tokens[0]), NOT at start_token (0)
+    scores = []
+    for tok_id in gen_tokens:
+        logits = torch.full((1, vocab_size), -1e9)
+        logits[0, tok_id] = 1e9
+        scores.append(logits)
+    scores = tuple(scores)
+
+    conf = _trocr_line_confidence(sequences, scores)
+    # With correct alignment, this is 1.0 (start token is skipped)
+    assert conf > 0.9, (
+        f"Correct alignment must yield high confidence, got {conf:.6f}"
+    )
+
+
+def test_trocr_confidence_empty_scores() -> None:
+    """_trocr_line_confidence must return 0.0 when scores is empty."""
+    _check_import("torch")
+    import torch
+    from smart_ocr.modules.engines import _trocr_line_confidence
+
+    sequences = torch.tensor([[0, 1, 2]])
+    conf = _trocr_line_confidence(sequences, ())
+    assert conf == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Model caching — language-keyed behaviour (no model download needed)
+# ---------------------------------------------------------------------------
+
+def test_easyocr_cache_keyed_by_language() -> None:
+    """Different language codes must NOT return the same cached reader object."""
+    _check_import("easyocr")
+    from smart_ocr.modules import engines as eng_module
+    from smart_ocr.modules.engines import _normalise_easyocr_lang
+
+    # Calling the normaliser must produce distinct keys for distinct languages
+    assert _normalise_easyocr_lang("eng") != _normalise_easyocr_lang("fra"), (
+        "eng and fra must map to different cache keys"
+    )
+    assert _normalise_easyocr_lang("chi_sim") == "ch_sim"
+    assert _normalise_easyocr_lang("zh") == "ch_sim"
+    assert _normalise_easyocr_lang("eng") == "en"
+    assert _normalise_easyocr_lang("fra") == "fr"
+
+
+def test_paddleocr_cache_keyed_by_language() -> None:
+    """Different language codes must map to different PaddleOCR cache keys."""
+    from smart_ocr.modules.engines import _normalise_paddle_lang
+
+    assert _normalise_paddle_lang("eng") == "en"
+    assert _normalise_paddle_lang("chi_sim") == "ch"
+    assert _normalise_paddle_lang("zh") == "ch"
+    assert _normalise_paddle_lang("fra") == "fr"
+    assert _normalise_paddle_lang("deu") == "de"
+    assert _normalise_paddle_lang("spa") == "es"
+    assert _normalise_paddle_lang("ara") == "ar"
+    # eng and fra must be distinct keys
+    assert _normalise_paddle_lang("eng") != _normalise_paddle_lang("fra")

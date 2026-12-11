@@ -19,6 +19,7 @@ using ThreadPoolExecutor.
 """
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
@@ -84,14 +85,30 @@ logger.info("GPU available: %s", _GPU_AVAILABLE)
 # Engine caches (module-level singletons)
 # ---------------------------------------------------------------------------
 
+# Tesseract: only binary-path config; no per-language cache needed.
 _tesseract_configured: bool = False
-_easyocr_reader: Optional[Any] = None
-_paddleocr_instance: Optional[Any] = None
-_paddleocr_det_instance: Optional[Any] = None  # detection-only, for TrOCR pre-step
-_trocr_processor: Optional[Any] = None
-_trocr_model: Optional[Any] = None
-_trocr_model_name: str = ""
+_tesseract_lock = threading.Lock()
+
+# EasyOCR: keyed by the normalised language code (e.g. "en", "ch_sim").
+# Multiple concurrent cold-starts are prevented by _easyocr_lock.
+_easyocr_cache: Dict[str, Any] = {}
+_easyocr_lock = threading.Lock()
+
+# PaddleOCR full: keyed by normalised paddle language code (e.g. "en", "ch").
+_paddleocr_cache: Dict[str, Any] = {}
+_paddleocr_lock = threading.Lock()
+
+# PaddleOCR detection-only: single instance (language-agnostic).
+_paddleocr_det_instance: Optional[Any] = None
+_paddleocr_det_lock = threading.Lock()
+
+# TrOCR: keyed by model name.
+_trocr_cache: Dict[str, Any] = {}
+_trocr_lock = threading.Lock()
+
+# docTR: single instance.
 _doctr_model: Optional[Any] = None
+_doctr_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -99,17 +116,20 @@ _doctr_model: Optional[Any] = None
 # ---------------------------------------------------------------------------
 
 def _ensure_tesseract() -> None:
-    """Configure pytesseract binary path once."""
+    """Configure pytesseract binary path once (thread-safe)."""
     global _tesseract_configured  # noqa: PLW0603
     if _tesseract_configured:
         return
-    try:
-        import pytesseract
-        if TESSERACT_CMD and TESSERACT_CMD != "tesseract":
-            pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-        _tesseract_configured = True
-    except ImportError as exc:
-        raise ImportError("pytesseract is not installed.") from exc
+    with _tesseract_lock:
+        if _tesseract_configured:  # re-check after acquiring lock
+            return
+        try:
+            import pytesseract
+            if TESSERACT_CMD and TESSERACT_CMD != "tesseract":
+                pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+            _tesseract_configured = True
+        except ImportError as exc:
+            raise ImportError("pytesseract is not installed.") from exc
 
 
 def run_tesseract(image_path: str, language: str = "eng") -> EngineResult:
@@ -162,18 +182,30 @@ def run_tesseract(image_path: str, language: str = "eng") -> EngineResult:
 # Module 4b: EasyOCR
 # ---------------------------------------------------------------------------
 
+def _normalise_easyocr_lang(language: str) -> str:
+    """Map a Tesseract-style language code to an EasyOCR language code."""
+    if language in ("chi_sim", "zh"):
+        return "ch_sim"
+    return language[:2]
+
+
 def _get_easyocr(language: str = "en") -> Any:
-    """Lazy-load and cache the EasyOCR reader."""
-    global _easyocr_reader  # noqa: PLW0603
-    if _easyocr_reader is None:
-        import easyocr
-        lang_code = "ch_sim" if language in ("chi_sim", "zh") else language[:2]
-        # EasyOCR uses ISO 639-1 two-letter codes
-        _easyocr_reader = easyocr.Reader(
-            [lang_code], gpu=_GPU_AVAILABLE, verbose=False
-        )
-        logger.info("EasyOCR reader loaded (lang=%s, gpu=%s).", lang_code, _GPU_AVAILABLE)
-    return _easyocr_reader
+    """Lazy-load and cache the EasyOCR reader, keyed by normalised language code.
+
+    Thread-safe: uses a per-module lock so that two concurrent cold-start
+    requests for the same language do not create duplicate Reader instances.
+    """
+    lang_code = _normalise_easyocr_lang(language)
+    if lang_code in _easyocr_cache:
+        return _easyocr_cache[lang_code]
+    with _easyocr_lock:
+        # Re-check inside lock in case another thread populated it
+        if lang_code not in _easyocr_cache:
+            import easyocr
+            reader = easyocr.Reader([lang_code], gpu=_GPU_AVAILABLE, verbose=False)
+            _easyocr_cache[lang_code] = reader
+            logger.info("EasyOCR reader loaded (lang=%s, gpu=%s).", lang_code, _GPU_AVAILABLE)
+    return _easyocr_cache[lang_code]
 
 
 def run_easyocr(image_path: str, language: str = "eng") -> EngineResult:
@@ -216,30 +248,51 @@ def run_easyocr(image_path: str, language: str = "eng") -> EngineResult:
 # Module 4c: PaddleOCR
 # ---------------------------------------------------------------------------
 
+_PADDLE_LANG_MAP = {
+    "chi_sim": "ch", "zh": "ch",
+    "fra": "fr", "deu": "de", "spa": "es", "ara": "ar",
+    "eng": "en",
+}
+
+
+def _normalise_paddle_lang(language: str) -> str:
+    """Map a Tesseract-style language code to a PaddleOCR language code."""
+    return _PADDLE_LANG_MAP.get(language, language[:2])
+
+
 def _get_paddleocr(language: str = "en", det_only: bool = False) -> Any:
-    """Lazy-load and cache PaddleOCR (full or detection-only)."""
-    global _paddleocr_instance, _paddleocr_det_instance  # noqa: PLW0603
+    """Lazy-load and cache PaddleOCR, keyed by language (full) or as a singleton (det-only).
+
+    Thread-safe via per-mode locks.
+    """
+    global _paddleocr_det_instance  # noqa: PLW0603
 
     if det_only:
-        if _paddleocr_det_instance is None:
-            from paddleocr import PaddleOCR
-            _paddleocr_det_instance = PaddleOCR(
-                use_angle_cls=False, lang="en", use_gpu=_GPU_AVAILABLE,
-                show_log=False, rec=False
-            )
-            logger.info("PaddleOCR (det-only) loaded.")
+        if _paddleocr_det_instance is not None:
+            return _paddleocr_det_instance
+        with _paddleocr_det_lock:
+            if _paddleocr_det_instance is None:
+                from paddleocr import PaddleOCR
+                _paddleocr_det_instance = PaddleOCR(
+                    use_angle_cls=False, lang="en", use_gpu=_GPU_AVAILABLE,
+                    show_log=False, rec=False
+                )
+                logger.info("PaddleOCR (det-only) loaded.")
         return _paddleocr_det_instance
 
-    if _paddleocr_instance is None:
-        from paddleocr import PaddleOCR
-        lang_map = {"chi_sim": "ch", "fra": "fr", "deu": "de", "spa": "es", "ara": "ar"}
-        paddle_lang = lang_map.get(language, language[:2])
-        _paddleocr_instance = PaddleOCR(
-            use_angle_cls=True, lang=paddle_lang, use_gpu=_GPU_AVAILABLE,
-            show_log=False
-        )
-        logger.info("PaddleOCR loaded (lang=%s, gpu=%s).", paddle_lang, _GPU_AVAILABLE)
-    return _paddleocr_instance
+    paddle_lang = _normalise_paddle_lang(language)
+    if paddle_lang in _paddleocr_cache:
+        return _paddleocr_cache[paddle_lang]
+    with _paddleocr_lock:
+        if paddle_lang not in _paddleocr_cache:
+            from paddleocr import PaddleOCR
+            instance = PaddleOCR(
+                use_angle_cls=True, lang=paddle_lang, use_gpu=_GPU_AVAILABLE,
+                show_log=False
+            )
+            _paddleocr_cache[paddle_lang] = instance
+            logger.info("PaddleOCR loaded (lang=%s, gpu=%s).", paddle_lang, _GPU_AVAILABLE)
+    return _paddleocr_cache[paddle_lang]
 
 
 def run_paddleocr(image_path: str, language: str = "eng") -> EngineResult:
@@ -287,43 +340,66 @@ def run_paddleocr(image_path: str, language: str = "eng") -> EngineResult:
 # ---------------------------------------------------------------------------
 
 def _get_trocr(model_name: str):
-    """Lazy-load and cache the TrOCR processor + model."""
-    global _trocr_processor, _trocr_model, _trocr_model_name  # noqa: PLW0603
-    if _trocr_processor is None or _trocr_model_name != model_name:
-        from transformers import TrOCRProcessor, VisionEncoderDecoderModel
-        import torch
+    """Lazy-load and cache the TrOCR processor + model, keyed by model_name.
 
-        logger.info("Loading TrOCR model: %s …", model_name)
-        _trocr_processor = TrOCRProcessor.from_pretrained(model_name)
-        _trocr_model = VisionEncoderDecoderModel.from_pretrained(model_name)
-        device = "cuda" if _GPU_AVAILABLE else "cpu"
-        _trocr_model = _trocr_model.to(device)
-        _trocr_model_name = model_name
-        logger.info("TrOCR model loaded on %s.", device)
-    return _trocr_processor, _trocr_model
+    Thread-safe via _trocr_lock.
+    """
+    if model_name in _trocr_cache:
+        return _trocr_cache[model_name]
+    with _trocr_lock:
+        if model_name not in _trocr_cache:
+            from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+
+            logger.info("Loading TrOCR model: %s …", model_name)
+            processor = TrOCRProcessor.from_pretrained(model_name)
+            model = VisionEncoderDecoderModel.from_pretrained(model_name)
+            device = "cuda" if _GPU_AVAILABLE else "cpu"
+            model = model.to(device)
+            _trocr_cache[model_name] = (processor, model)
+            logger.info("TrOCR model '%s' loaded on %s.", model_name, device)
+    return _trocr_cache[model_name]
 
 
-def _trocr_line_confidence(output, scores, processor) -> float:
+def _trocr_line_confidence(sequences, scores) -> float:
     """Compute mean token probability from generate() scores.
 
+    ``model.generate(output_scores=True)`` returns:
+      - ``sequences``:  shape ``(1, S)`` where ``S = 1 + T``.
+                        ``sequences[0, 0]`` is the decoder *start* token;
+                        ``sequences[0, 1:]`` are the T generated tokens.
+      - ``scores``:     tuple of T tensors, each ``(1, vocab_size)``,
+                        one per generated step (the start token has no
+                        corresponding score entry).
+
+    Therefore ``scores[i]`` corresponds to ``sequences[0, i + 1]``.
+
     Args:
-        output: Generated token IDs (1-D tensor).
-        scores: Tuple of per-step logit tensors from generate().
-        processor: The TrOCRProcessor used for decoding.
+        sequences: Generated token IDs, shape ``(1, S)`` or ``(S,)`` (after [0]).
+        scores:    Tuple of per-step logit tensors from generate().
 
     Returns:
-        Mean of softmax token probabilities (0–1).
+        Mean softmax probability over the generated (non-start) tokens, 0–1.
+        Returns 0.0 if ``scores`` is empty.
     """
     import torch
 
     if not scores:
         return 0.0
+
+    # Accept either (1, S) or (S,) shapes
+    if sequences.dim() == 2:
+        generated_ids = sequences[0, 1:]  # skip decoder start token
+    else:
+        generated_ids = sequences[1:]     # already 1-D, skip start token
+
     token_probs = []
     for step_idx, step_scores in enumerate(scores):
+        if step_idx >= generated_ids.shape[0]:
+            break
         probs = torch.softmax(step_scores, dim=-1)
-        if step_idx < output.shape[0]:
-            token_id = output[step_idx].item()
-            token_probs.append(float(probs[0, token_id].item()))
+        token_id = generated_ids[step_idx].item()
+        token_probs.append(float(probs[0, token_id].item()))
+
     return float(np.mean(token_probs)) if token_probs else 0.0
 
 
@@ -343,10 +419,10 @@ def _run_trocr_on_crop(crop_pil, processor, model, device: str) -> tuple[str, fl
             return_dict_in_generate=True,
             max_new_tokens=128,
         )
-    sequences = output.sequences[0]
-    scores = output.scores  # tuple of (1, vocab_size) tensors
-    text = processor.tokenizer.decode(sequences, skip_special_tokens=True)
-    conf = _trocr_line_confidence(sequences, scores, processor)
+    sequences = output.sequences  # shape (1, S); keep 2-D for alignment
+    scores = output.scores        # tuple of T tensors, one per generated token
+    text = processor.tokenizer.decode(sequences[0], skip_special_tokens=True)
+    conf = _trocr_line_confidence(sequences, scores)
     return text.strip(), conf
 
 
@@ -438,15 +514,17 @@ def run_trocr(
 # ---------------------------------------------------------------------------
 
 def _get_doctr():
-    """Lazy-load and cache the docTR predictor."""
+    """Lazy-load and cache the docTR predictor (thread-safe)."""
     global _doctr_model  # noqa: PLW0603
-    if _doctr_model is None:
-        from doctr.models import ocr_predictor
-        _doctr_model = ocr_predictor(pretrained=True)
-        if _GPU_AVAILABLE:
-            import torch
-            _doctr_model = _doctr_model.cuda()
-        logger.info("docTR predictor loaded (gpu=%s).", _GPU_AVAILABLE)
+    if _doctr_model is not None:
+        return _doctr_model
+    with _doctr_lock:
+        if _doctr_model is None:
+            from doctr.models import ocr_predictor
+            _doctr_model = ocr_predictor(pretrained=True)
+            if _GPU_AVAILABLE:
+                _doctr_model = _doctr_model.cuda()
+            logger.info("docTR predictor loaded (gpu=%s).", _GPU_AVAILABLE)
     return _doctr_model
 
 

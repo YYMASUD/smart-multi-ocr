@@ -123,11 +123,30 @@ def _char_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, a.lower(), b.lower()).ratio()
 
 
-def _align_words(anchor_words: List[str], hypothesis_words: List[str]) -> List[Tuple[Optional[str], Optional[str]]]:
+def _align_words(
+    anchor_words: List[str], hypothesis_words: List[str]
+) -> List[Tuple[Optional[str], Optional[str]]]:
     """Align hypothesis words to anchor words using SequenceMatcher.
 
-    Returns a list of (anchor_word, hyp_word | None) pairs; None means
-    there is no matching word at that position.
+    Returns a list of (anchor_word, hyp_word | None) pairs indexed by
+    anchor position.  ``hyp_word`` is ``None`` when no hypothesis word
+    was matched to that anchor slot.
+
+    Design decisions
+    ----------------
+    * ``"equal"`` and equal-length ``"replace"`` blocks are paired 1-to-1.
+    * Unequal-length ``"replace"`` blocks are resolved greedily **without
+      reuse**: each hypothesis word is claimed at most once.  For every
+      anchor word we find the best available (not yet matched) hypothesis
+      word by character similarity; if the best similarity is below
+      ``FUSION_CHAR_SIMILARITY_THRESHOLD`` the anchor slot gets ``None``.
+    * ``"delete"`` (anchor word has no counterpart) → ``(anchor_word, None)``.
+    * ``"insert"`` (hypothesis has extra words the anchor doesn't) →
+      those words are intentionally **not** added to the aligned list,
+      because the alignment is anchor-indexed.  Their vote weight is
+      already distributed to the nearest equal/replace positions by
+      SequenceMatcher; completely novel insertions (e.g. hallucinated
+      words) are silently dropped, which is the safest behaviour.
     """
     sm = SequenceMatcher(None, anchor_words, hypothesis_words, autojunk=False)
     aligned: List[Tuple[Optional[str], Optional[str]]] = []
@@ -141,31 +160,34 @@ def _align_words(anchor_words: List[str], hypothesis_words: List[str]) -> List[T
                 aligned.append((aw, bw))
 
         elif opcode == "replace":
-            # For unequal-length replace blocks, pair up by character similarity
             if len(a_block) == len(b_block):
+                # 1-to-1 pairing — straightforward
                 for aw, bw in zip(a_block, b_block):
                     aligned.append((aw, bw))
             else:
-                # Pair the most similar ones; fill remaining with None
+                # Unequal lengths: greedy 1-to-1 matching by character
+                # similarity, each hypothesis word used at most once.
+                available = list(b_block)  # pool of unmatched hypothesis words
                 for aw in a_block:
-                    best_bw = None
+                    best_idx = -1
                     best_sim = -1.0
-                    for bw in b_block:
+                    for idx, bw in enumerate(available):
                         sim = _char_similarity(aw, bw)
                         if sim > best_sim:
                             best_sim = sim
-                            best_bw = bw
-                    if best_sim >= FUSION_CHAR_SIMILARITY_THRESHOLD:
-                        aligned.append((aw, best_bw))
+                            best_idx = idx
+                    if best_idx >= 0 and best_sim >= FUSION_CHAR_SIMILARITY_THRESHOLD:
+                        aligned.append((aw, available.pop(best_idx)))
                     else:
                         aligned.append((aw, None))
 
         elif opcode == "delete":
+            # Anchor word has no hypothesis counterpart
             for aw in a_block:
                 aligned.append((aw, None))
 
         elif opcode == "insert":
-            # Hypothesis has extra words not in anchor; skip them
+            # Hypothesis has words the anchor does not; skip them (anchor-indexed view)
             pass
 
     return aligned

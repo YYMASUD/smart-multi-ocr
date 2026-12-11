@@ -9,9 +9,11 @@
 # ============================================================
 
 # --- Core image processing ------------------------------------------
+# numpy<2 restriction was overly conservative; 2.x is compatible with
+# all pinned packages below on Python 3.10+.
 opencv-python-headless>=4.8,<5
-Pillow>=10.0,<12
-numpy>=1.24,<2
+Pillow>=10.0,<13
+numpy>=1.24
 
 # --- PDF support (optional; needed for PDF input) -------------------
 pdf2image>=1.16
@@ -23,20 +25,23 @@ pytesseract>=0.3.10
 easyocr>=1.7
 
 # --- PaddleOCR (CPU) ------------------------------------------------
-# For GPU builds replace paddlepaddle with paddlepaddle-gpu
+# For GPU builds replace paddlepaddle with paddlepaddle-gpu.
+# PaddlePaddle 2.6+ ships its own protobuf; pin to avoid conflicts with
+# torch's protobuf when both are installed in the same venv.
 paddlepaddle>=2.5,<3
-paddleocr>=2.7
+paddleocr>=2.7,<3
 
 # --- TrOCR (HuggingFace Transformers + PyTorch) ---------------------
-# Pin torch to avoid conflicts with PaddlePaddle's protobuf dependency
+# torch 2.x and paddlepaddle 2.5/2.6 share protobuf 3.20.x; installing
+# in this order works: paddlepaddle first, then torch.
 torch>=2.0,<3
 torchvision>=0.15,<1
-transformers>=4.35,<5
+transformers>=4.40,<5
 sentencepiece>=0.1.99
 
 # --- docTR ----------------------------------------------------------
-# python-doctr with PyTorch backend
-python-doctr[torch]>=0.8
+# python-doctr with PyTorch backend.  Requires torch to be installed first.
+python-doctr[torch]>=0.8,<1
 
 # --- Metrics --------------------------------------------------------
 jiwer>=3.0
@@ -47,10 +52,12 @@ pandas>=2.0
 plotly>=5.18
 
 # --- FastAPI (REST API) ---------------------------------------------
-fastapi>=0.108
-uvicorn[standard]>=0.25
-python-multipart>=0.0.6
+fastapi>=0.111,<1
+uvicorn[standard]>=0.29,<1
+python-multipart>=0.0.9
+httpx>=0.27          # required by FastAPI TestClient
 
 # --- Testing --------------------------------------------------------
 pytest>=7.4
 pytest-cov>=4.1
+pytest-asyncio>=0.23  # for any async test helpers

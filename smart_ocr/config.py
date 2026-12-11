@@ -108,6 +108,20 @@ LOG_FORMAT: str = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 API_HOST: str = "0.0.0.0"
 API_PORT: int = 8000
 
+# Maximum upload size in bytes (default 20 MB)
+API_MAX_UPLOAD_BYTES: int = int(os.getenv("API_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+
+# Maximum image dimension (width or height) in pixels
+API_MAX_IMAGE_DIM: int = int(os.getenv("API_MAX_IMAGE_DIM", "10000"))
+
+# Maximum concurrent OCR requests in-flight (semaphore)
+API_MAX_CONCURRENT_REQUESTS: int = int(os.getenv("API_MAX_CONCURRENT_REQUESTS", "4"))
+
+# Allowed image MIME types / file extensions
+API_ALLOWED_EXTENSIONS: frozenset = frozenset(
+    {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp", ".pdf"}
+)
+
 # ---------------------------------------------------------------------------
 # Benchmark
 # ---------------------------------------------------------------------------

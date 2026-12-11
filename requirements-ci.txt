@@ -1,0 +1,30 @@
+# requirements-ci.txt — Lightweight dependency set for CI
+#
+# This file installs only the packages needed to run the FAST (unit) tests:
+#   - test_fusion.py      (pure Python, no ML)
+#   - test_preprocess.py  (OpenCV + Pillow)
+#   - test_engines.py     (torch for TrOCR confidence test; OCR engine tests skip)
+#   - test_api.py         (FastAPI TestClient; OCR pipeline is mocked)
+#
+# Integration tests that require real model downloads (EasyOCR, PaddleOCR,
+# TrOCR, docTR) are marked with pytest.skip() inside the test file and do NOT
+# run in CI unless the INTEGRATION_TESTS=1 env var is set.
+
+# Core image processing
+opencv-python-headless>=4.8,<5
+Pillow>=10.0,<13
+numpy>=1.24
+
+# FastAPI stack (needed by test_api.py)
+fastapi>=0.111,<1
+uvicorn[standard]>=0.29,<1
+python-multipart>=0.0.9
+httpx>=0.27
+
+# TrOCR confidence unit test (CPU-only, no model download)
+torch>=2.0,<3
+
+# Testing
+pytest>=7.4
+pytest-cov>=4.1
+pytest-asyncio>=0.23
