@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env
+
+# Models (large files; download at runtime)
+smart_ocr/models/*.pth
+smart_ocr/models/*.pt
+smart_ocr/models/*.bin
+
+# Output files
+smart_ocr/outputs/*.csv
+smart_ocr/outputs/*.txt
+smart_ocr/outputs/*.json
+smart_ocr/outputs/preprocessed/
+
+# IDE / OS
+.idea/
+.vscode/
+*.DS_Store
+Thumbs.db
+
+# Pytest
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Streamlit
+.streamlit/
+
+# Jupyter
+*.ipynb
+.ipynb_checkpoints/
