@@ -1,0 +1,56 @@
+# ============================================================
+# Smart Multi-Engine OCR System — requirements.txt
+# Python 3.10
+#
+# IMPORTANT: PaddlePaddle and PyTorch may conflict if installed
+# into the same environment.  The recommended approach is to use
+# Docker (see Dockerfile) or a dedicated virtual environment.
+# A fallback using separate venvs is documented in README.md.
+# ============================================================
+
+# --- Core image processing ------------------------------------------
+opencv-python-headless>=4.8,<5
+Pillow>=10.0,<12
+numpy>=1.24,<2
+
+# --- PDF support (optional; needed for PDF input) -------------------
+pdf2image>=1.16
+
+# --- Tesseract ------------------------------------------------------
+pytesseract>=0.3.10
+
+# --- EasyOCR --------------------------------------------------------
+easyocr>=1.7
+
+# --- PaddleOCR (CPU) ------------------------------------------------
+# For GPU builds replace paddlepaddle with paddlepaddle-gpu
+paddlepaddle>=2.5,<3
+paddleocr>=2.7
+
+# --- TrOCR (HuggingFace Transformers + PyTorch) ---------------------
+# Pin torch to avoid conflicts with PaddlePaddle's protobuf dependency
+torch>=2.0,<3
+torchvision>=0.15,<1
+transformers>=4.35,<5
+sentencepiece>=0.1.99
+
+# --- docTR ----------------------------------------------------------
+# python-doctr with PyTorch backend
+python-doctr[torch]>=0.8
+
+# --- Metrics --------------------------------------------------------
+jiwer>=3.0
+
+# --- Streamlit UI ---------------------------------------------------
+streamlit>=1.30
+pandas>=2.0
+plotly>=5.18
+
+# --- FastAPI (REST API) ---------------------------------------------
+fastapi>=0.108
+uvicorn[standard]>=0.25
+python-multipart>=0.0.6
+
+# --- Testing --------------------------------------------------------
+pytest>=7.4
+pytest-cov>=4.1
