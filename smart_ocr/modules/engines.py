@@ -1,0 +1,578 @@
+"""
+engines.py — Module 4: OCR engine wrappers.
+
+Each wrapper:
+  - Lazy-loads its model once and caches it.
+  - Returns a standard result dict:
+    {
+        "engine":     str,
+        "text":       str,
+        "confidence": float (0–1),
+        "time":       float (seconds),
+        "boxes":      list of [x1, y1, x2, y2],
+        "error":      str | None,
+    }
+  - Is wrapped in try/except so a single failure never crashes the app.
+
+``run_all(engines, original_path, clean_path)`` runs engines in parallel
+using ThreadPoolExecutor.
+"""
+
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from smart_ocr.config import (
+    MAX_WORKERS,
+    TESSERACT_CMD,
+    TESSERACT_CONF_THRESHOLD,
+    TROCR_PRINTED_MODEL,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Standard result type
+# ---------------------------------------------------------------------------
+EngineResult = Dict[str, Any]
+
+_EMPTY_RESULT_TEMPLATE: EngineResult = {
+    "engine": "",
+    "text": "",
+    "confidence": 0.0,
+    "time": 0.0,
+    "boxes": [],
+    "error": None,
+}
+
+
+def _make_result(engine: str, **kwargs) -> EngineResult:
+    """Build a standard result dict, filling missing fields with defaults."""
+    result = dict(_EMPTY_RESULT_TEMPLATE)
+    result["engine"] = engine
+    result.update(kwargs)
+    return result
+
+
+def _error_result(engine: str, exc: Exception, elapsed: float = 0.0) -> EngineResult:
+    """Return an error result without raising."""
+    logger.error("[%s] Error: %s", engine, exc, exc_info=True)
+    return _make_result(engine, error=str(exc), time=elapsed)
+
+
+# ---------------------------------------------------------------------------
+# GPU detection
+# ---------------------------------------------------------------------------
+
+def _use_gpu() -> bool:
+    """Return True if a CUDA-capable GPU is available."""
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+_GPU_AVAILABLE: bool = _use_gpu()
+logger.info("GPU available: %s", _GPU_AVAILABLE)
+
+
+# ---------------------------------------------------------------------------
+# Engine caches (module-level singletons)
+# ---------------------------------------------------------------------------
+
+_tesseract_configured: bool = False
+_easyocr_reader: Optional[Any] = None
+_paddleocr_instance: Optional[Any] = None
+_paddleocr_det_instance: Optional[Any] = None  # detection-only, for TrOCR pre-step
+_trocr_processor: Optional[Any] = None
+_trocr_model: Optional[Any] = None
+_trocr_model_name: str = ""
+_doctr_model: Optional[Any] = None
+
+
+# ---------------------------------------------------------------------------
+# Module 4a: Tesseract
+# ---------------------------------------------------------------------------
+
+def _ensure_tesseract() -> None:
+    """Configure pytesseract binary path once."""
+    global _tesseract_configured  # noqa: PLW0603
+    if _tesseract_configured:
+        return
+    try:
+        import pytesseract
+        if TESSERACT_CMD and TESSERACT_CMD != "tesseract":
+            pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+        _tesseract_configured = True
+    except ImportError as exc:
+        raise ImportError("pytesseract is not installed.") from exc
+
+
+def run_tesseract(image_path: str, language: str = "eng") -> EngineResult:
+    """Run Tesseract OCR on the CLEAN (binarised) image.
+
+    Args:
+        image_path: Path to the clean preprocessed image.
+        language:   Tesseract language code (default "eng").
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    t0 = time.perf_counter()
+    try:
+        import pytesseract
+        from PIL import Image as PILImage
+
+        _ensure_tesseract()
+        pil_img = PILImage.open(image_path)
+        data = pytesseract.image_to_data(
+            pil_img, lang=language, output_type=pytesseract.Output.DICT
+        )
+
+        words, confs, boxes = [], [], []
+        for i, word in enumerate(data["text"]):
+            word = word.strip()
+            if not word:
+                continue
+            raw_conf = float(data["conf"][i])
+            if raw_conf < 0:
+                continue
+            conf_norm = raw_conf / 100.0
+            if conf_norm <= TESSERACT_CONF_THRESHOLD:
+                continue
+            words.append(word)
+            confs.append(conf_norm)
+            x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+            boxes.append([x, y, x + w, y + h])
+
+        text = " ".join(words)
+        avg_conf = float(np.mean(confs)) if confs else 0.0
+        elapsed = time.perf_counter() - t0
+        return _make_result("tesseract", text=text, confidence=round(avg_conf, 4),
+                             time=round(elapsed, 4), boxes=boxes)
+    except Exception as exc:
+        return _error_result("tesseract", exc, time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Module 4b: EasyOCR
+# ---------------------------------------------------------------------------
+
+def _get_easyocr(language: str = "en") -> Any:
+    """Lazy-load and cache the EasyOCR reader."""
+    global _easyocr_reader  # noqa: PLW0603
+    if _easyocr_reader is None:
+        import easyocr
+        lang_code = "ch_sim" if language in ("chi_sim", "zh") else language[:2]
+        # EasyOCR uses ISO 639-1 two-letter codes
+        _easyocr_reader = easyocr.Reader(
+            [lang_code], gpu=_GPU_AVAILABLE, verbose=False
+        )
+        logger.info("EasyOCR reader loaded (lang=%s, gpu=%s).", lang_code, _GPU_AVAILABLE)
+    return _easyocr_reader
+
+
+def run_easyocr(image_path: str, language: str = "eng") -> EngineResult:
+    """Run EasyOCR on the ORIGINAL image.
+
+    Args:
+        image_path: Path to the original image.
+        language:   Language code (Tesseract-style; mapped internally).
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    t0 = time.perf_counter()
+    try:
+        reader = _get_easyocr(language)
+        results = reader.readtext(image_path, detail=1)
+
+        words, confs, boxes = [], [], []
+        for item in results:
+            bbox, text, conf = item
+            if not text.strip():
+                continue
+            words.append(text.strip())
+            confs.append(float(conf))
+            pts = np.array(bbox, dtype=int)
+            x1, y1 = pts[:, 0].min(), pts[:, 1].min()
+            x2, y2 = pts[:, 0].max(), pts[:, 1].max()
+            boxes.append([int(x1), int(y1), int(x2), int(y2)])
+
+        text = " ".join(words)
+        avg_conf = float(np.mean(confs)) if confs else 0.0
+        elapsed = time.perf_counter() - t0
+        return _make_result("easyocr", text=text, confidence=round(avg_conf, 4),
+                             time=round(elapsed, 4), boxes=boxes)
+    except Exception as exc:
+        return _error_result("easyocr", exc, time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Module 4c: PaddleOCR
+# ---------------------------------------------------------------------------
+
+def _get_paddleocr(language: str = "en", det_only: bool = False) -> Any:
+    """Lazy-load and cache PaddleOCR (full or detection-only)."""
+    global _paddleocr_instance, _paddleocr_det_instance  # noqa: PLW0603
+
+    if det_only:
+        if _paddleocr_det_instance is None:
+            from paddleocr import PaddleOCR
+            _paddleocr_det_instance = PaddleOCR(
+                use_angle_cls=False, lang="en", use_gpu=_GPU_AVAILABLE,
+                show_log=False, rec=False
+            )
+            logger.info("PaddleOCR (det-only) loaded.")
+        return _paddleocr_det_instance
+
+    if _paddleocr_instance is None:
+        from paddleocr import PaddleOCR
+        lang_map = {"chi_sim": "ch", "fra": "fr", "deu": "de", "spa": "es", "ara": "ar"}
+        paddle_lang = lang_map.get(language, language[:2])
+        _paddleocr_instance = PaddleOCR(
+            use_angle_cls=True, lang=paddle_lang, use_gpu=_GPU_AVAILABLE,
+            show_log=False
+        )
+        logger.info("PaddleOCR loaded (lang=%s, gpu=%s).", paddle_lang, _GPU_AVAILABLE)
+    return _paddleocr_instance
+
+
+def run_paddleocr(image_path: str, language: str = "eng") -> EngineResult:
+    """Run PaddleOCR on the ORIGINAL image.
+
+    Args:
+        image_path: Path to the original image.
+        language:   Language code.
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    t0 = time.perf_counter()
+    try:
+        ocr = _get_paddleocr(language)
+        raw = ocr.ocr(image_path, cls=True)
+
+        words, confs, boxes = [], [], []
+        # raw may be [None] when no text is found
+        if raw and raw[0] is not None:
+            for line in raw[0]:
+                if line is None:
+                    continue
+                bbox, (text, conf) = line
+                if not text.strip():
+                    continue
+                words.append(text.strip())
+                confs.append(float(conf))
+                pts = np.array(bbox, dtype=int)
+                x1, y1 = pts[:, 0].min(), pts[:, 1].min()
+                x2, y2 = pts[:, 0].max(), pts[:, 1].max()
+                boxes.append([int(x1), int(y1), int(x2), int(y2)])
+
+        text = " ".join(words)
+        avg_conf = float(np.mean(confs)) if confs else 0.0
+        elapsed = time.perf_counter() - t0
+        return _make_result("paddleocr", text=text, confidence=round(avg_conf, 4),
+                             time=round(elapsed, 4), boxes=boxes)
+    except Exception as exc:
+        return _error_result("paddleocr", exc, time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Module 4d: TrOCR
+# ---------------------------------------------------------------------------
+
+def _get_trocr(model_name: str):
+    """Lazy-load and cache the TrOCR processor + model."""
+    global _trocr_processor, _trocr_model, _trocr_model_name  # noqa: PLW0603
+    if _trocr_processor is None or _trocr_model_name != model_name:
+        from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+        import torch
+
+        logger.info("Loading TrOCR model: %s …", model_name)
+        _trocr_processor = TrOCRProcessor.from_pretrained(model_name)
+        _trocr_model = VisionEncoderDecoderModel.from_pretrained(model_name)
+        device = "cuda" if _GPU_AVAILABLE else "cpu"
+        _trocr_model = _trocr_model.to(device)
+        _trocr_model_name = model_name
+        logger.info("TrOCR model loaded on %s.", device)
+    return _trocr_processor, _trocr_model
+
+
+def _trocr_line_confidence(output, scores, processor) -> float:
+    """Compute mean token probability from generate() scores.
+
+    Args:
+        output: Generated token IDs (1-D tensor).
+        scores: Tuple of per-step logit tensors from generate().
+        processor: The TrOCRProcessor used for decoding.
+
+    Returns:
+        Mean of softmax token probabilities (0–1).
+    """
+    import torch
+
+    if not scores:
+        return 0.0
+    token_probs = []
+    for step_idx, step_scores in enumerate(scores):
+        probs = torch.softmax(step_scores, dim=-1)
+        if step_idx < output.shape[0]:
+            token_id = output[step_idx].item()
+            token_probs.append(float(probs[0, token_id].item()))
+    return float(np.mean(token_probs)) if token_probs else 0.0
+
+
+def _run_trocr_on_crop(crop_pil, processor, model, device: str) -> tuple[str, float]:
+    """Run TrOCR on a single-line PIL crop.
+
+    Returns:
+        (text, confidence)
+    """
+    import torch
+
+    pixel_values = processor(images=crop_pil, return_tensors="pt").pixel_values.to(device)
+    with torch.no_grad():
+        output = model.generate(
+            pixel_values,
+            output_scores=True,
+            return_dict_in_generate=True,
+            max_new_tokens=128,
+        )
+    sequences = output.sequences[0]
+    scores = output.scores  # tuple of (1, vocab_size) tensors
+    text = processor.tokenizer.decode(sequences, skip_special_tokens=True)
+    conf = _trocr_line_confidence(sequences, scores, processor)
+    return text.strip(), conf
+
+
+def run_trocr(
+    image_path: str,
+    model_name: str = TROCR_PRINTED_MODEL,
+    language: str = "eng",
+) -> EngineResult:
+    """Run TrOCR on the ORIGINAL image.
+
+    Pipeline:
+    1. Use PaddleOCR detection-only to find line bounding boxes.
+    2. Sort boxes top-to-bottom, left-to-right.
+    3. Crop each line and run TrOCR individually.
+    4. Join lines; average confidences.
+    5. Fall back to full-image inference if no boxes are detected.
+
+    Args:
+        image_path:  Path to the original image.
+        model_name:  HuggingFace model ID.
+        language:    Unused (TrOCR is English-only by default); kept for API consistency.
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    t0 = time.perf_counter()
+    try:
+        import torch
+        from PIL import Image as PILImage
+
+        processor, model = _get_trocr(model_name)
+        device = next(model.parameters()).device.type
+
+        pil_img = PILImage.open(image_path).convert("RGB")
+        img_w, img_h = pil_img.size
+
+        # --- Step 1: Detect lines with PaddleOCR ----------------------------
+        boxes_raw: List[List[int]] = []
+        try:
+            det_ocr = _get_paddleocr(det_only=True)
+            det_result = det_ocr.ocr(image_path, cls=False)
+            if det_result and det_result[0]:
+                for line in det_result[0]:
+                    if line is None:
+                        continue
+                    pts = np.array(line, dtype=int)
+                    x1, y1 = pts[:, 0].min(), pts[:, 1].min()
+                    x2, y2 = pts[:, 0].max(), pts[:, 1].max()
+                    # Add a small vertical margin
+                    y1 = max(0, y1 - 4)
+                    y2 = min(img_h, y2 + 4)
+                    boxes_raw.append([int(x1), int(y1), int(x2), int(y2)])
+        except Exception as det_exc:
+            logger.warning("TrOCR: PaddleOCR detection failed (%s); using full image.", det_exc)
+
+        # --- Step 2: Sort top-to-bottom, left-to-right ----------------------
+        boxes_raw.sort(key=lambda b: (b[1], b[0]))
+
+        # --- Steps 3–5: Crop + infer ----------------------------------------
+        line_texts, line_confs = [], []
+
+        if boxes_raw:
+            for box in boxes_raw:
+                x1, y1, x2, y2 = box
+                crop = pil_img.crop((x1, y1, x2, y2))
+                if crop.width < 4 or crop.height < 4:
+                    continue
+                txt, conf = _run_trocr_on_crop(crop, processor, model, device)
+                if txt:
+                    line_texts.append(txt)
+                    line_confs.append(conf)
+        else:
+            # Fallback: whole image
+            txt, conf = _run_trocr_on_crop(pil_img, processor, model, device)
+            line_texts.append(txt)
+            line_confs.append(conf)
+
+        text = "\n".join(line_texts)
+        avg_conf = float(np.mean(line_confs)) if line_confs else 0.0
+        elapsed = time.perf_counter() - t0
+        return _make_result("trocr", text=text, confidence=round(avg_conf, 4),
+                             time=round(elapsed, 4), boxes=boxes_raw)
+    except Exception as exc:
+        return _error_result("trocr", exc, time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Module 4e: docTR
+# ---------------------------------------------------------------------------
+
+def _get_doctr():
+    """Lazy-load and cache the docTR predictor."""
+    global _doctr_model  # noqa: PLW0603
+    if _doctr_model is None:
+        from doctr.models import ocr_predictor
+        _doctr_model = ocr_predictor(pretrained=True)
+        if _GPU_AVAILABLE:
+            import torch
+            _doctr_model = _doctr_model.cuda()
+        logger.info("docTR predictor loaded (gpu=%s).", _GPU_AVAILABLE)
+    return _doctr_model
+
+
+def run_doctr(image_path: str, language: str = "eng") -> EngineResult:
+    """Run docTR on the ORIGINAL image.
+
+    Args:
+        image_path: Path to the original image.
+        language:   Unused (docTR handles multi-script internally).
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    t0 = time.perf_counter()
+    try:
+        from doctr.io import DocumentFile
+
+        predictor = _get_doctr()
+        doc = DocumentFile.from_images([image_path])
+        result = predictor(doc)
+
+        words_list, confs, boxes = [], [], []
+        for page in result.pages:
+            for block in page.blocks:
+                for line in block.lines:
+                    for word in line.words:
+                        value = word.value.strip()
+                        if not value:
+                            continue
+                        words_list.append(value)
+                        confs.append(float(word.confidence))
+                        # word.geometry is ((x_min, y_min), (x_max, y_max)) in relative coords
+                        g = word.geometry
+                        h, w = page.dimensions
+                        x1 = int(g[0][0] * w)
+                        y1 = int(g[0][1] * h)
+                        x2 = int(g[1][0] * w)
+                        y2 = int(g[1][1] * h)
+                        boxes.append([x1, y1, x2, y2])
+
+        text = " ".join(words_list)
+        avg_conf = float(np.mean(confs)) if confs else 0.0
+        elapsed = time.perf_counter() - t0
+        return _make_result("doctr", text=text, confidence=round(avg_conf, 4),
+                             time=round(elapsed, 4), boxes=boxes)
+    except Exception as exc:
+        return _error_result("doctr", exc, time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+_ENGINE_RUNNERS = {
+    "tesseract": run_tesseract,
+    "easyocr":   run_easyocr,
+    "paddleocr": run_paddleocr,
+    "trocr":     run_trocr,
+    "doctr":     run_doctr,
+}
+
+
+def run_engine(
+    engine_name: str,
+    image_path: str,
+    language: str = "eng",
+    trocr_model: str = TROCR_PRINTED_MODEL,
+) -> EngineResult:
+    """Run a single named engine.
+
+    Args:
+        engine_name: One of the keys in _ENGINE_RUNNERS.
+        image_path:  Path to pass to the engine (clean for tesseract, original for rest).
+        language:    Language code.
+        trocr_model: TrOCR model variant (used only when engine_name == "trocr").
+
+    Returns:
+        Standard EngineResult dict.
+    """
+    runner = _ENGINE_RUNNERS.get(engine_name.lower())
+    if runner is None:
+        return _make_result(engine_name, error=f"Unknown engine '{engine_name}'")
+    if engine_name.lower() == "trocr":
+        return runner(image_path, model_name=trocr_model, language=language)
+    return runner(image_path, language=language)
+
+
+def run_all(
+    engines: List[str],
+    original_path: str,
+    clean_path: str,
+    language: str = "eng",
+    trocr_model: str = TROCR_PRINTED_MODEL,
+) -> List[EngineResult]:
+    """Run multiple engines in parallel using ThreadPoolExecutor.
+
+    Tesseract receives the CLEAN image; all other engines receive the ORIGINAL.
+
+    Args:
+        engines:       List of engine names to run.
+        original_path: Path to the original (colour) image.
+        clean_path:    Path to the preprocessed/binarised image.
+        language:      Language code.
+        trocr_model:   TrOCR model variant.
+
+    Returns:
+        List of EngineResult dicts, in the order engines were submitted.
+    """
+    logger.info("Running engines in parallel: %s", engines)
+    futures_map = {}
+
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(engines))) as executor:
+        for name in engines:
+            img_path = clean_path if name.lower() == "tesseract" else original_path
+            future = executor.submit(
+                run_engine, name, img_path, language, trocr_model
+            )
+            futures_map[future] = name
+
+    # Collect in submission order for reproducibility
+    results_by_name = {}
+    for future in as_completed(futures_map):
+        name = futures_map[future]
+        try:
+            results_by_name[name] = future.result()
+        except Exception as exc:
+            results_by_name[name] = _error_result(name, exc)
+
+    return [results_by_name[n] for n in engines if n in results_by_name]
